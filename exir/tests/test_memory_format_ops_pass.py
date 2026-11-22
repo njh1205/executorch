@@ -539,6 +539,30 @@ class TestMemoryFormatOpsPass(unittest.TestCase):
                     for output, expected in zip(outputs, model(sample), strict=True):
                         torch.testing.assert_close(output, expected)
 
+    def test_nonzero_of_channels_last_input(self) -> None:
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return torch.nonzero(x)
+
+        x = torch.zeros(1, 2, 2, 3)
+        x[0, 0, 0, 1], x[0, 1, 0, 0], x[0, 0, 1, 2] = 1.0, 2.0, 3.0
+        x = x.to(memory_format=torch.channels_last)
+        for skip_dim_order in (False, True):
+            with self.subTest(skip_dim_order=skip_dim_order):
+                program = to_edge(
+                    export(Model(), (x,), strict=True),
+                    compile_config=EdgeCompileConfig(_skip_dim_order=skip_dim_order),
+                ).to_executorch()
+                module = _load_for_executorch_from_buffer(program.buffer)
+                if skip_dim_order:
+                    # Without dim order ops nothing can copy the input into the
+                    # default dim order, so the kernel refuses it.
+                    with self.assertRaisesRegex(RuntimeError, "0x12"):
+                        module.run_method("forward", (x,))
+                else:
+                    (output,) = module.run_method("forward", (x,))
+                    torch.testing.assert_close(output, torch.nonzero(x))
+
     # Only test dim order replacement result in lean mode test.
     # This test is irrelevant with operator mode.
     def test_dim_order_replacement(self) -> None:
