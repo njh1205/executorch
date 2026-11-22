@@ -19,6 +19,7 @@ from executorch.exir import (
     EdgeCompileConfig,
     ExecutorchBackendConfig,
     ExecutorchProgram,
+    ExirExportedProgram,
 )
 from executorch.exir._serialize._cord import Cord
 from executorch.exir.backend.test.op_partitioner_demo import (
@@ -46,6 +47,7 @@ from executorch.extension.pybindings.portable_lib import (
     _load_for_executorch_from_buffer,
 )
 from torch._export.verifier import SpecViolationError, Verifier
+from torch._higher_order_ops.map import map as torch_map
 from torch.export import Dim, export, ExportedProgram
 from torch.export._trace import _export
 from torch.fx.passes.infra.pass_manager import PassManager
@@ -1409,6 +1411,67 @@ class TestProgramManagers(unittest.TestCase):
         )
         self.assertTrue(issubclass(transformed.verifiers[0], MyVerifier))
         self.assertFalse(issubclass(program.verifiers[0], MyVerifier))
+
+    def test_as_strided_of_input_with_other_layout_is_refused(self):
+        def restrided_in_place(x):
+            y = x.reshape(1, 3, 2, 1) + 0
+            y.as_strided_((1, 3, 2, 1), (6, 1, 3, 3))
+            return torch.as_strided(y, (4,), (1,))
+
+        cases = {
+            "as_strided": lambda x: torch.as_strided(x.t(), (4,), (1,)),
+            "as_strided_": lambda x: (x.t() + 0).as_strided_((4,), (1,)) + 0,
+            "as_strided_copy": lambda x: torch.ops.aten.as_strided_copy(
+                x.t(), [4], [1]
+            ),
+            "storage_offset": lambda x: torch.as_strided(
+                x.flatten()[1:], (2,), (1,), 0
+            ),
+            "map_body": lambda x: torch_map(
+                lambda row: torch.as_strided(row, (2,), (1,)) + 0, x.t()
+            ),
+            "map_body_storage_offset": lambda x: torch_map(
+                lambda row: torch.as_strided(row, (2,), (1,), 0) + 0, x
+            ),
+            "result_of_channels_last_view": lambda x: torch.as_strided(
+                torch.relu(x.reshape(1, 1, 2, 3).permute(0, 3, 1, 2)), (4,), (1,)
+            ),
+            "cond_operand_channels_last_view": lambda x: torch.cond(
+                x.sum() > 0,
+                lambda t: torch.as_strided(torch.relu(t), (4,), (1,)),
+                lambda t: torch.as_strided(t * 2, (4,), (1,)),
+                (x.reshape(1, 1, 2, 3).permute(0, 3, 1, 2),),
+            ),
+            "restrided_in_place": restrided_in_place,
+            "unsafe_view_of_channels_last": lambda x: torch.as_strided(
+                torch.ops.aten._unsafe_view(
+                    x.reshape(1, 3, 2, 1).clone(memory_format=torch.channels_last),
+                    [1, 3, 2, 1],
+                ),
+                (4,),
+                (1,),
+            ),
+        }
+        lowerings = {
+            "to_edge": to_edge,
+            "to_edge_transform_and_lower": to_edge_transform_and_lower,
+            "legacy": lambda program: ExirExportedProgram(program, False).to_edge(),
+        }
+        x = torch.arange(6.0).reshape(2, 3)
+        for name, read in cases.items():
+            for lowering, lower in lowerings.items():
+                with self.subTest(name=name, lowering=lowering):
+                    program = export(WrapperModule(read), (x,), strict=False)
+                    with self.assertRaisesRegex(RuntimeError, "not contiguous"):
+                        lower(program)
+
+        def cloned(x):
+            column = x.t()[1].clone(memory_format=torch.contiguous_format)
+            return torch.as_strided(column, (2,), (1,))
+
+        program = to_edge(export(WrapperModule(cloned), (x,), strict=False))
+        module = _load_for_executorch_from_buffer(program.to_executorch().buffer)
+        torch.testing.assert_close(module.run_method("forward", (x,))[0], cloned(x))
 
     def test_to_edge_decomposes_bernoulli_p(self):
         class BernoulliP(torch.nn.Module):

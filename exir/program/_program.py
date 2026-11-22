@@ -95,6 +95,10 @@ from executorch.exir.verification.verifier import (
 from torch._export.passes import ReplaceViewOpsWithViewCopyOpsPass
 from torch._export.utils import _detect_fake_mode_from_gm
 from torch._export.verifier import Verifier
+from torch._prims_common import (
+    is_channels_last_contiguous_or_false,
+    is_contiguous_or_false,
+)
 from torch.export import ExportedProgram
 from torch.export._remove_auto_functionalized_pass import (
     unsafe_remove_auto_functionalized_pass,
@@ -102,6 +106,7 @@ from torch.export._remove_auto_functionalized_pass import (
 from torch.export.exported_program import InputKind, InputSpec, TensorArgument
 from torch.fx import _pytree as fx_pytree
 from torch.fx._compatibility import compatibility
+from torch.fx.experimental.symbolic_shapes import guard_or_false
 from torch.fx.passes.infra.pass_manager import PassManager as GraphModulePassManager
 
 from torch.utils import _pytree as pytree
@@ -706,7 +711,80 @@ def _get_aten_to_edge_passes(config: EdgeCompileConfig):
     return pre_op_replace_passes, post_op_replace_passes
 
 
+def _check_as_strided(graph_module: torch.fx.GraphModule) -> None:
+    # as_strided reads the memory of its input in the layout PyTorch gives it.
+    # ExecuTorch gives a view, and the result of nonzero, new contiguous memory,
+    # so an input laid out otherwise, or starting inside the memory of another
+    # tensor, would read other elements. ExecuTorch keeps a channels last layout
+    # made from program inputs by ops that return new memory, unlike _unsafe_view.
+    modules = [m for m in graph_module.modules() if isinstance(m, torch.fx.GraphModule)]
+    # A map body gets a slice of each mapped input, which is a view in eager
+    # although its placeholder records contiguous strides.
+    sliced = {
+        placeholder: x.meta["val"][0]
+        for module in modules
+        for node in module.graph.find_nodes(
+            op="call_function", target=torch.ops.higher_order.map_impl
+        )
+        for placeholder, x in zip(
+            getattr(module, node.args[0].target).graph.find_nodes(op="placeholder"),
+            node.args[1],
+        )
+    }
+    for module in modules:
+        reads = [
+            n
+            for target in (
+                torch.ops.aten.as_strided.default,
+                torch.ops.aten.as_strided_.default,
+                torch.ops.aten.as_strided_copy.default,
+            )
+            for n in module.graph.find_nodes(op="call_function", target=target)
+        ]
+        kept: Dict[torch.fx.Node, bool] = {}
+        for n in module.graph.nodes if reads else ():
+            val = sliced.get(n, n.meta.get("val"))
+            kept[n] = (
+                not isinstance(val, torch.Tensor)
+                or is_contiguous_or_false(val)
+                or is_channels_last_contiguous_or_false(val)
+                and (
+                    (n.op == "placeholder" and module is graph_module)
+                    or isinstance(n.target, torch._ops.OpOverload)
+                    and not any(a.alias_info for a in n.target._schema.arguments)
+                    and n.target != torch.ops.aten._unsafe_view.default
+                    and all(kept[i] for i in n.all_input_nodes)
+                )
+            )
+        for node in reads:
+            source = node.args[0].meta.get("val")
+            offset = node.kwargs.get(
+                "storage_offset", node.args[3] if len(node.args) > 3 else None
+            )
+            if isinstance(source, torch.Tensor) and (
+                not kept[node.args[0]]
+                or (
+                    offset is not None
+                    and (
+                        node.args[0] in sliced
+                        or not guard_or_false(source.storage_offset() == 0)
+                    )
+                )
+            ):
+                raise RuntimeError(
+                    f"{node.format_node()} reads an input that is not contiguous, "
+                    "or that starts inside the memory of another tensor, such as "
+                    "a column slice t[:, 0] or the result of nonzero. ExecuTorch "
+                    "gives that input new contiguous memory, so as_strided would "
+                    "read other elements than in eager mode. To read the input in "
+                    "its logical order, call "
+                    ".clone(memory_format=torch.contiguous_format) on it before "
+                    "as_strided."
+                )
+
+
 def _to_edge(ep, config: EdgeCompileConfig) -> "ExirExportedProgram":
+    _check_as_strided(ep.exported_program.graph_module)
     if config._check_ir_validity:
         try:
             EXIRATenDialectVerifier()(ep.exported_program.graph_module)
@@ -1226,6 +1304,7 @@ def _gen_edge_manager_for_partitioners(
     ops_set_to_not_decompose_by_program = defaultdict(list)
     edge_programs: Dict[str, ExportedProgram] = {}
     for name, program in aten_programs.items():
+        _check_as_strided(program.graph_module)
         partitioners_for_program = partitioner.get(name, [])
         program = _apply_pre_decomposition_transforms(program, partitioners_for_program)
 
@@ -1543,6 +1622,7 @@ def to_edge(
     edge_programs: Dict[str, ExportedProgram] = {}
 
     for name, program in aten_programs.items():
+        _check_as_strided(program.graph_module)
         # Decompose to Core ATen
         table = _default_decomposition_table()
         preserve_ops = []
