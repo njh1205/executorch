@@ -143,6 +143,76 @@ class TestCudaBackendCompileOptions(unittest.TestCase):
         self.assertEqual(outer, {"kernel_outer"})
         self.assertIs(CppWrapperCpu.generate_c_shim_extern_kernel_call, original)
 
+    def test_device_move_keeps_dynamic_sizes(self):
+        from executorch.backends.cuda.cuda_backend import _aoti_device_type_for_weight
+        from executorch.backends.cuda.cuda_weight_collector import CudaWeightCollector
+        from torch.export import Dim
+
+        class RowsMinusOne(torch.nn.Module):
+            # A contiguous [1, n - 1, 8] output: moving it with .to compares
+            # its strides, which guards n > 2 and so pins n in [2, 3] to 3.
+            def forward(self, x, rows):
+                return x.new_zeros(1, rows.shape[0] - 1, 8)
+
+        for low_memory in (False, True):
+            with self.subTest(low_memory=low_memory):
+                program = export(
+                    RowsMinusOne(),
+                    (torch.randn(1, 4, 8), torch.arange(3)),
+                    dynamic_shapes=({}, {0: Dim("rows", min=2, max=3)}),
+                    strict=True,
+                )
+                specs = [_LOW_MEMORY_ON] if low_memory else []
+                with CudaWeightCollector().capture(_aoti_device_type_for_weight):
+                    moved = CudaBackend.move_program_to_device(program, "cuda", specs)
+                (output,) = next(n for n in moved.graph.nodes if n.op == "output").args[
+                    0
+                ]
+                rows = next(n for n in moved.graph.nodes if n.name == "rows")
+                size = rows.meta["val"].shape[0]
+                self.assertIsInstance(size, torch.SymInt)
+                self.assertEqual(output.meta["val"].device.type, "cuda")
+                self.assertEqual(str(output.meta["val"].shape[1]), f"{size} - 1")
+
+    def test_device_move_refuses_to_guard_an_input_size(self):
+        import sympy
+        from executorch.backends.aoti.aoti_backend import move_exported_program
+        from torch.export import Dim
+
+        class Rows(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("scale", torch.ones(1))
+
+            def forward(self, rows):
+                return rows * self.scale
+
+        # Guards a move that compared the size against its hint could add: one
+        # that narrows its range and one that only specializes it.
+        for guard, message in (
+            (lambda size: size > 2, "narrowed the range"),
+            (lambda size: sympy.Eq(sympy.Mod(size, 2), 1), "guarded its input"),
+        ):
+            with self.subTest(message=message):
+                program = export(
+                    Rows(),
+                    (torch.arange(3.0),),
+                    dynamic_shapes=({0: Dim("rows", min=2, max=8)},),
+                    strict=True,
+                )
+                size = (
+                    next(n for n in program.graph.nodes if n.name == "rows")
+                    .meta["val"]
+                    .shape[0]
+                )
+
+                def guarding_move(name, tensor):
+                    size.node.shape_env.evaluate_expr(guard(size.node.expr))
+                    return tensor.to("cuda")
+
+                with self.assertRaisesRegex(RuntimeError, message):
+                    move_exported_program(program, "cuda", guarding_move)
+
     def test_low_memory_triton_reduction_loads_stay_loop_scoped(self):
         from executorch.backends.cuda.cuda_backend import (
             _keep_triton_reduction_loads_loop_scoped,
