@@ -367,6 +367,29 @@ def add_kv_layout_arguments(parser) -> None:
     )
 
 
+def add_host_embeddings_argument(parser) -> None:
+    parser.add_argument(
+        "--host-embeddings",
+        action="store_true",
+        help="CUDA with --use-offgraph-kv-cache and --mmproj: export "
+        "forward_from_embeddings with host inputs, so the runtime assembles "
+        "image prompts on the host. A runtime that takes the 8-input "
+        "key-range vision encoder but assembles prompts only on the host fully "
+        "serves such an export; a runtime that takes only the 9-input "
+        "dense-mask encoder refuses it either way.",
+    )
+
+
+def check_host_embeddings(parser, args) -> None:
+    if args.host_embeddings and not (
+        args.backend == "cuda" and args.use_offgraph_kv_cache and args.mmproj
+    ):
+        parser.error(
+            "--host-embeddings needs --backend cuda, --use-offgraph-kv-cache and "
+            "--mmproj."
+        )
+
+
 def batched_sequence_manifest(
     sequence_manifest: str,
     max_seqs: int,
@@ -498,10 +521,10 @@ def export_cuda_batching(  # noqa: C901
 
     With ``vision_model`` the token forwards are unchanged, and image prompts run
     through three more methods: ``vision_encoder``, ``embed_text`` and a dynamic
-    ``forward_from_embeddings`` over the same cache and weights. Without a
-    DFlash draft and unless ``device_embeddings`` is False, image prompts are
-    assembled in device memory (see ``device_residency``); runtimes fall back
-    to host assembly for programs exported otherwise.
+    ``forward_from_embeddings`` over the same cache and weights. Unless
+    ``device_embeddings`` is False, image prompts are assembled in device
+    memory (see ``device_residency``); runtimes fall back to host assembly for
+    programs exported otherwise.
 
     Returns the ExecutorchProgramManager so callers can inspect it.
     """
@@ -576,8 +599,7 @@ def export_cuda_batching(  # noqa: C901
     has_vision = vision_model is not None and pos_embed_table is not None
     if (vision_model is None) != (pos_embed_table is None):
         raise ValueError("vision_model and pos_embed_table must be given together")
-    # The DFlash runtime feeds the target host embeddings.
-    device_embeddings = device_embeddings and has_vision and dflash_draft is None
+    device_embeddings = device_embeddings and has_vision
     forward_sizes = tuple(sorted({int(n) for n in forward_sizes}))
     widest_static = forward_sizes[-1] if forward_sizes else 0
     if not forward_sizes or forward_sizes[0] != 1:
@@ -1519,16 +1541,7 @@ def main() -> None:
         help="Optional FP32-output linear implementation for vision blocks "
         "0-34. The default preserves the original all-BF16 encoder.",
     )
-    parser.add_argument(
-        "--host-embeddings",
-        action="store_true",
-        help="CUDA with --use-offgraph-kv-cache and --mmproj: export "
-        "forward_from_embeddings with host inputs, so the runtime assembles "
-        "image prompts on the host. A runtime that takes the 8-input "
-        "key-range vision encoder but assembles prompts only on the host fully "
-        "serves such an export; a runtime that takes only the 9-input "
-        "dense-mask encoder refuses it either way.",
-    )
+    add_host_embeddings_argument(parser)
     common.add_torchao_helion_argument(parser, "--torchao")
     add_nvfp4_attn_act_argument(parser)
     args = parser.parse_args()
@@ -1551,13 +1564,7 @@ def main() -> None:
         parser.error("--max-prefill-chunk is only supported with --backend mlx.")
     if args.use_offgraph_kv_cache and args.turboquant:
         parser.error("--use-offgraph-kv-cache cannot be combined with --turboquant.")
-    if args.host_embeddings and not (
-        args.backend == "cuda" and args.use_offgraph_kv_cache and args.mmproj
-    ):
-        parser.error(
-            "--host-embeddings needs --backend cuda, --use-offgraph-kv-cache and "
-            "--mmproj."
-        )
+    check_host_embeddings(parser, args)
     use_native_context = args.backend == "mlx" and args.use_offgraph_kv_cache
     if use_native_context and args.max_seq_len != parser.get_default("max_seq_len"):
         warnings.warn(
