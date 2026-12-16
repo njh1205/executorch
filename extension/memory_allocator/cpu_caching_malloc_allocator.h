@@ -49,7 +49,7 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
    * Cache key is the size of the allocation.
    * If requested size is found in the cache returns the cached pointer.
    * What it does not do:
-   * No speculative allocation for any future allocations.
+   * No speculative allocation of blocks, only of the room to cache them.
    */
  private:
   void free_everything();
@@ -57,8 +57,15 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
  protected:
   // Invariants.
   // New invariants must be written.
+  // Within max_size_, each slot's capacity covers its cached blocks plus the
+  // blocks of its size handed out since the last reset(). allocate() keeps
+  // this, so reset() can cache them without allocating. Where it does not hold
+  // (a subclass changes a slot, or, with both c10 options, adding or erasing a
+  // size moves one), reset() frees the blocks that do not fit.
   FlatHashMap<size_t, SmallVector<void*, 16>> available_map_;
   FlatHashMap<void*, size_t> allocation_map_;
+  // Blocks of each size malloced and not freed yet, cached or handed out.
+  FlatHashMap<size_t, size_t> block_counts_;
   // Since allocation_map_ and other member variables are mutated/read via
   // all public APIs, we need a mutex to protect concurrent access to these
   // instance members.
@@ -78,11 +85,13 @@ class CPUCachingAllocator : public executorch::runtime::MemoryAllocator {
   CPUCachingAllocator(CPUCachingAllocator&&) = delete;
   CPUCachingAllocator& operator=(CPUCachingAllocator&&) = delete;
   // Checks the cache to see if allocation of size bytes can be found.
-  // If so return cached memory, else
-  // allocates memory, records it for caching and returns.
+  // If so return cached memory, else allocates memory, records it for caching
+  // and returns. Its bookkeeping can throw std::bad_alloc when memory is low.
   void* allocate(
       size_t size,
       size_t alignment = kCachingAllocatorDefaultAlignment) override;
+  // Returns the blocks handed out since the last reset to the cache, freeing
+  // any without room, or everything when over max_size. Does not allocate.
   void reset() override;
   ~CPUCachingAllocator();
 };

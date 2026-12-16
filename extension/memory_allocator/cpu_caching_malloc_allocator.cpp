@@ -33,13 +33,33 @@ void* CPUCachingAllocator::allocate(size_t size, size_t alignment) {
   // 2. Allocate new memory
   // 2 can lead to current_size > max_size_
   if (it == available_map_.end() || it->second.empty()) {
+    // The slot is empty, so every counted block of this size is handed out.
+    auto& block_count = block_counts_[size];
+    const bool within_max_size =
+        size <= max_size_ && current_size_ <= max_size_ - size;
+    const bool new_slot = it == available_map_.end();
+    // Keep room for every block of this size that reset() will cache. Make it
+    // before malloc, and add a new slot only with its room, so running out of
+    // memory here loses no block and leaves no empty slot.
+    if (within_max_size && (new_slot || it->second.capacity() <= block_count)) {
+      SmallVector<void*, 16> room;
+      room.reserve(2 * block_count + 1);
+      available_map_[size] = std::move(room);
+    }
     void* ptr = std::malloc(size);
     if (ptr == nullptr) {
       ET_LOG(Error, "Failed to allocate memory");
+      if (new_slot) {
+        available_map_.erase(size);
+      }
+      if (block_count == 0) {
+        block_counts_.erase(size);
+      }
       return nullptr;
     }
     current_size_ += size;
     allocation_map_[ptr] = size;
+    ++block_count;
     return alignPointer(ptr, alignment);
   }
   void* ptr = it->second.back();
@@ -63,6 +83,7 @@ void CPUCachingAllocator::free_everything() {
     std::free(ptr);
   }
   allocation_map_.clear();
+  block_counts_.clear();
   // Note that purely by the design, clearing available map does not
   // mean that our current allocated size is zero.
   current_size_ = 0;
@@ -81,8 +102,19 @@ void CPUCachingAllocator::reset() {
     for (auto& it : allocation_map_) {
       void* ptr = it.first;
       size_t alloc_size = it.second;
-      // Cache the memory
-      available_map_[alloc_size].push_back(ptr);
+      // Caching past the room allocate() kept would allocate, so free instead.
+      auto slot = available_map_.find(alloc_size);
+      if (slot != available_map_.end() &&
+          slot->second.size() < slot->second.capacity()) {
+        slot->second.push_back(ptr);
+      } else {
+        std::free(ptr);
+        current_size_ -= alloc_size;
+        auto count = block_counts_.find(alloc_size);
+        if (count != block_counts_.end() && count->second > 0) {
+          --count->second;
+        }
+      }
     }
     allocation_map_.clear();
   }
