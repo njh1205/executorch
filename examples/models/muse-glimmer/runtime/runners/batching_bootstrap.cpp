@@ -149,8 +149,8 @@ DEFINE_uint64(
     "Maximum input JSONL frame bytes");
 DEFINE_int32(
     max_vision_patches,
-    4096,
-    "Vision patch cap, further limited by artifact");
+    0,
+    "Vision patch cap, at most the artifact's limit; 0 uses that limit");
 DEFINE_int64(
     max_image_pixels,
     16 * 1024 * 1024,

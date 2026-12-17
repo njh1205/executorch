@@ -82,6 +82,10 @@ runtime::Result<int64_t> check_vision_abi(
     aten::ScalarType dtype,
     int max_patches,
     const char* backend) {
+  ET_CHECK_OR_RETURN_ERROR(
+      max_patches == 0 || max_patches >= 4,
+      InvalidArgument,
+      "max_vision_patches must be 0 or at least 4");
   ET_CHECK_OK_OR_RETURN_ERROR(
       check_constant_method(module, "get_max_vision_patches"));
   ET_ASSIGN_OR_RETURN(
@@ -124,7 +128,7 @@ runtime::Result<int64_t> check_vision_abi(
   if (!tensor_abi(output, dtype, {1, patches / 4, hidden})) {
     return Error::InvalidProgram;
   }
-  return std::min<int64_t>(patches, max_patches) / 4;
+  return (max_patches ? std::min<int64_t>(patches, max_patches) : patches) / 4;
 }
 } // namespace muse_glimmer_abi
 
